@@ -5,8 +5,8 @@ from alpaca.trading.enums import AssetClass, AssetStatus, OrderSide, TimeInForce
 from alpaca.data.historical import StockHistoricalDataClient
 from alpaca.data.requests import StockSnapshotRequest
 
-API_KEY = os.environ["PKLWFIFR3W3SVFZUHR7AIS4COT"]
-SECRET_KEY = os.environ["7PJ741BEz48WqCfkRGpNvSahJc1T9g62gWgvYBNx7TpP"]
+API_KEY = os.environ["ALPACA_API_KEY"]
+SECRET_KEY = os.environ["ALPACA_SECRET_KEY"]
 TOP_10_CRYPTOS = ["BTC/USD","ETH/USD","SOL/USD","XRP/USD","AVAX/USD","LINK/USD","DOGE/USD","ADA/USD","DOT/USD","LTC/USD"]
 
 client = TradingClient(API_KEY, SECRET_KEY, paper=True)
