@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DIFC Auto-Trader Control</title>
+<style>
+  body{font-family:system-ui,sans-serif;background:#0b0e14;color:#e6edf3;max-width:720px;margin:24px auto;padding:0 16px}
+  .card{background:#161b22;border:1px solid #30363d;border-radius:12px;padding:18px;margin-bottom:16px}
+  h1{font-size:22px;margin:0 0 12px} h2{font-size:14px;color:#8b949e;margin:0 0 10px;text-transform:uppercase}
+  input,select,textarea{width:100%;box-sizing:border-box;background:#0d1117;color:#fff;border:1px solid #30363d;border-radius:8px;padding:10px;margin:6px 0 12px;font-size:14px}
+  .row{display:flex;gap:10px;flex-wrap:wrap} .row>*{flex:1}
+  button{background:#238636;color:#fff;border:none;border-radius:8px;padding:12px 16px;font-weight:600;cursor:pointer;font-size:14px}
+  button.red{background:#da3633} button.blue{background:#1f6feb} button:hover{opacity:.9}
+  table{width:100%;border-collapse:collapse;font-size:13px} td,th{padding:8px;border-bottom:1px solid #21262d;text-align:left}
+  .pos{color:#3fb950} .neg{color:#f85149} #status{font-size:13px;color:#58a6ff;margin-top:8px}
+</style>
+</head>
+<body>
+<h1>⚡ DIFC 24/7 Auto-Trader Control</h1>
+
+<div class="card">
+  <h2>1. Connect Keys (Saved Locally in Your Browser Only)</h2>
+  <div class="row">
+    <input id="ghToken" type="password" placeholder="GitHub Token (repo + workflow)">
+    <input id="alpKey" type="password" placeholder="Alpaca Paper API Key">
+    <input id="alpSec" type="password" placeholder="Alpaca Paper Secret Key">
+  </div>
+  <button class="blue" onclick="saveKeys()">Connect & Load Dashboard</button>
+  <div id="status"></div>
+</div>
+
+<div class="card">
+  <h2>2. Bot Controls & Asset Watchlist</h2>
+  <div class="row">
+    <div><label>Bot Status</label><select id="enabled"><option value="true">🟢 ON (Active 24/7)</option><option value="false">🔴 OFF (Paused)</option></select></div>
+    <div><label>Strategy Mode</label><select id="mode"><option value="smart">Smart Trend Filter (EMA20 > EMA50)</option><option value="nonstop">Non-Stop Mode (Always Fill Slots)</option></select></div>
+    <div><label>Max Open Trades</label><input id="maxPos" type="number" value="8" min="1" max="20"></div>
+  </div>
+  <label>Crypto Pairs (comma-separated)</label>
+  <textarea id="crypto" rows="2"></textarea>
+  <label>US Stocks (comma-separated)</label>
+  <textarea id="stocks" rows="2"></textarea>
+  <div class="row">
+    <button onclick="saveConfig()">💾 Save Settings to Bot</button>
+    <button class="blue" onclick="triggerRun()">▶️ Run Bot Now</button>
+    <button class="red" onclick="closeAll()">🛑 Close All Positions</button>
+  </div>
+</div>
+
+<div class="card">
+  <h2>3. Live Alpaca Account (<span id="equity">—</span>)</h2>
+  <table><thead><tr><th>Asset</th><th>Side</th><th>Qty</th><th>Entry</th><th>P/L</th></tr></thead><tbody id="posBody"></tbody></table>
+</div>
+
+<script>
+const REPO = "hirlox1/difc-auto-trader";
+let cfgSha = "";
+const $ = id => document.getElementById(id);
+
+function loadSavedKeys(){
+  ["ghToken","alpKey","alpSec"].forEach(k => $(k).value = localStorage.getItem(k) || "");
+  if($("ghToken").value) loadAll();
+}
+function saveKeys(){
+  ["ghToken","alpKey","alpSec"].forEach(k => localStorage.setItem(k, $(k).value.trim()));
+  loadAll();
+}
+async function loadAll(){
+  $("status").textContent = "Syncing with GitHub & Alpaca...";
+  try {
+    const r = await fetch(`https://github.com{REPO}/contents/config.json`, {
+      headers:{Authorization:`token ${$("ghToken").value}`, Accept:"application/vnd.github.v3+json"}
+    });
+    if(!r.ok) throw new Error(r.status);
+    const d = await r.json();
+    cfgSha = d.sha;
+    const cfg = JSON.parse(atob(d.content.replace(/\n/g, "")));
+    $("enabled").value = String(cfg.enabled);
+    $("mode").value = cfg.mode || "smart";
+    $("maxPos").value = cfg.max_positions || 8;
+    $("crypto").value = (cfg.crypto || []).join(", ");
+    $("stocks").value = (cfg.stocks || []).join(", ");
+    $("status").textContent = "✅ Connected & synced.";
+  } catch(e){ $("status").textContent = "⚠️ Check GitHub Token (needs repo + workflow scope)."; }
+  refreshAlpaca();
+}
+async function saveConfig(){
+  const cfg = {
+    enabled: $("enabled").value === "true",
+    mode: $("mode").value,
+    max_positions: Number($("maxPos").value),
+    crypto: $("crypto").value.split(",").map(s=>s.trim().toUpperCase()).filter(Boolean),
+    stocks: $("stocks").value.split(",").map(s=>s.trim().toUpperCase()).filter(Boolean)
+  };
+  const r = await fetch(`https://github.com{REPO}/contents/config.json`, {
+    method:"PUT",
+    headers:{Authorization:`token ${$("ghToken").value}`, "Content-Type":"application/json"},
+    body: JSON.stringify({message:"Update bot config via web UI", content:btoa(JSON.stringify(cfg,null,2)), sha:cfgSha})
+  });
+  const d = await r.json();
+  if(d.content){ cfgSha = d.content.sha; $("status").textContent = "✅ Saved! Bot updated immediately."; }
+  else { $("status").textContent = "⚠️ Save failed — click Connect & Load Dashboard first."; }
+}
+async function triggerRun(){
+  const r = await fetch(`https://github.com{REPO}/actions/workflows/trade.yml/dispatches`, {
+    method:"POST", headers:{Authorization:`token ${$("ghToken").value}`}, body:JSON.stringify({ref:"main"})
+  });
+  $("status").textContent = r.ok ? "▶️ Triggered live bot run! Refreshing in 20s..." : "⚠️ Token needs 'workflow' scope to trigger runs.";
+  if(r.ok) setTimeout(refreshAlpaca, 20000);
+}
+async function refreshAlpaca(){
+  if(!$("alpKey").value) return;
+  const h = {"APCA-API-KEY-ID":$("alpKey").value, "APCA-API-SECRET-KEY":$("alpSec").value};
+  const acct = await (await fetch("https://alpaca.markets", {headers:h})).json();
+  if(acct.equity) $("equity").textContent = `$${Number(acct.equity).toLocaleString()} (Today P/L: $${(acct.equity - acct.last_equity).toFixed(2)})`;
+  const pos = await (await fetch("https://alpaca.markets", {headers:h})).json();
+  $("posBody").innerHTML = (Array.isArray(pos)?pos:[]).map(p => {
+    const pl = Number(p.unrealized_pl);
+    return `<tr><td><b>${p.symbol}</b></td><td>${p.side}</td><td>${Number(p.qty).toFixed(4)}</td><td>$${Number(p.avg_entry_price).toFixed(2)}</td><td class="${pl>=0?'pos':'neg'}">$${pl.toFixed(2)}</td></tr>`;
+  }).join("") || "<tr><td colspan='5'>No open positions</td></tr>";
+}
+async function closeAll(){
+  if(!confirm("Close all open Alpaca positions?")) return;
+  const h = {"APCA-API-KEY-ID":$("alpKey").value, "APCA-API-SECRET-KEY":$("alpSec").value};
+  await fetch("https://alpaca.markets", {method:"DELETE", headers:h});
+  $("status").textContent = "🛑 Closed all positions.";
+  setTimeout(refreshAlpaca, 2000);
+}
+loadSavedKeys();
+</script>
+</body>
+</html>
