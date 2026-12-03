@@ -1,11 +1,11 @@
-import os
+import os, json
 from datetime import datetime, timedelta, timezone
 import pandas as pd
 from alpaca.trading.client import TradingClient
-from alpaca.trading.requests import MarketOrderRequest, TakeProfitRequest, StopLossRequest, GetAssetsRequest
+from alpaca.trading.requests import MarketOrderRequest, TakeProfitRequest, StopLossRequest
 from alpaca.trading.enums import OrderSide, TimeInForce, OrderClass, AssetClass
 from alpaca.data.historical import StockHistoricalDataClient, CryptoHistoricalDataClient
-from alpaca.data.requests import StockBarsRequest, CryptoBarsRequest, StockSnapshotRequest
+from alpaca.data.requests import StockBarsRequest, CryptoBarsRequest
 from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 
 API_KEY = os.environ["ALPACA_API_KEY"]
@@ -14,72 +14,51 @@ SECRET_KEY = os.environ["ALPACA_SECRET_KEY"]
 trading = TradingClient(API_KEY, SECRET_KEY, paper=True)
 stock_data = StockHistoricalDataClient(API_KEY, SECRET_KEY)
 crypto_data = CryptoHistoricalDataClient(API_KEY, SECRET_KEY)
+RISK_PCT = 0.01
 
-CRYPTO_PAIRS = [
-    "BTC/USD", "ETH/USD", "SOL/USD", "XRP/USD", "AVAX/USD", "LINK/USD",
-    "DOGE/USD", "ADA/USD", "DOT/USD", "LTC/USD", "BCH/USD", "UNI/USD",
-    "AAVE/USD", "SHIB/USD", "PEPE/USD", "SUI/USD", "NEAR/USD", "ATOM/USD"
-]
-MAX_POSITIONS = 8
-RISK_PCT = 0.01  # Strictly 1% max risk per trade
-
-def analyze_setup(df, is_crypto=False):
-    if len(df) < 25:
+def analyze(df, mode, is_crypto):
+    if len(df) < 55:
         return None
-    close, high, low = df["close"], df["high"], df["low"]
-    ema21 = close.ewm(span=21, adjust=False).mean()
-    tr = pd.concat([high - low, (high - close.shift()).abs(), (low - close.shift()).abs()], axis=1).max(axis=1)
+    c, h, l = df["close"], df["high"], df["low"]
+    ema20 = c.ewm(span=20, adjust=False).mean()
+    ema50 = c.ewm(span=50, adjust=False).mean()
+    tr = pd.concat([h - l, (h - c.shift()).abs(), (l - c.shift()).abs()], axis=1).max(axis=1)
     atr = tr.ewm(alpha=1/14, adjust=False).mean()
+    price, e20, e50, a = float(c.iloc[-1]), float(ema20.iloc[-1]), float(ema50.iloc[-1]), float(atr.iloc[-1])
+    score = abs(e20 - e50) / price
+    if mode == "nonstop":
+        return ("LONG" if is_crypto or price >= e20 else "SHORT"), price, a, score
+    if price > e20 > e50:
+        return "LONG", price, a, score
+    if not is_crypto and price < e20 < e50:
+        return "SHORT", price, a, score
+    return None
 
-    c, e21, a = float(close.iloc[-1]), float(ema21.iloc[-1]), float(atr.iloc[-1])
-    dist = abs(c - e21) / c
-    if is_crypto:
-        return "LONG", c, a, dist
-    return ("LONG" if c >= e21 else "SHORT"), c, a, dist
-
-def manage_open_crypto(positions, tf_15m, start_dt):
+def manage_crypto(positions, tf, start_dt):
     for p in positions:
         if p.asset_class != AssetClass.CRYPTO:
             continue
         pair = p.symbol if "/" in p.symbol else p.symbol[:-3] + "/" + p.symbol[-3:]
         try:
-            bars = crypto_data.get_crypto_bars(CryptoBarsRequest(symbol_or_symbols=pair, timeframe=tf_15m, start=start_dt)).df
+            bars = crypto_data.get_crypto_bars(CryptoBarsRequest(symbol_or_symbols=pair, timeframe=tf, start=start_dt)).df
             if bars.empty:
                 continue
             df = bars.reset_index()
             tr = pd.concat([df["high"] - df["low"], (df["high"] - df["close"].shift()).abs(), (df["low"] - df["close"].shift()).abs()], axis=1).max(axis=1)
             atr = float(tr.ewm(alpha=1/14, adjust=False).mean().iloc[-1])
             entry, curr = float(p.avg_entry_price), float(p.current_price)
-            stop_dist = 1.2 * atr
-            if curr <= entry - stop_dist or curr >= entry + 2 * stop_dist:
+            if curr <= entry - 1.2 * atr or curr >= entry + 2.4 * atr:
                 trading.close_position(p.symbol)
-                print(f"CLOSED CRYPTO {pair} | Entry: {entry:.4f} | Exit: {curr:.4f}")
+                print(f"CLOSED {pair} | Entry: {entry:.4f} | Exit: {curr:.4f}")
         except Exception as e:
-            print(f"Crypto exit check skipped {pair}: {e}")
+            print(f"Skip exit {pair}: {e}")
 
-def get_top_stocks(limit=40):
-    assets = trading.get_all_assets(GetAssetsRequest(asset_class=AssetClass.US_EQUITY, status="active"))
-    symbols = [a.symbol for a in assets if a.tradable and a.fractionable and "." not in a.symbol]
-    movers = []
-    for i in range(0, len(symbols), 1000):
-        try:
-            snaps = stock_data.get_stock_snapshot(StockSnapshotRequest(symbol_or_symbols=symbols[i:i+1000]))
-            for sym, s in snaps.items():
-                if s and s.daily_bar and s.daily_bar.close >= 5 and s.daily_bar.volume >= 500_000:
-                    movers.append((sym, s.daily_bar.volume * s.daily_bar.close))
-        except Exception:
-            continue
-    movers.sort(key=lambda x: x[1], reverse=True)
-    return [m[0] for m in movers[:limit]]
-
-def execute_order(symbol, side_str, price, atr, equity, is_crypto=False):
+def execute(symbol, side_str, price, atr, equity, is_crypto):
     stop_dist = 1.2 * atr
     if stop_dist <= 0 or price <= 0:
         return
-    # Size for 1% max risk, capped at 12% of equity per slot so all 8 slots fit cleanly
     dollar_size = min((equity * RISK_PCT) / (stop_dist / price), equity * 0.12)
-    qty = dollar_size / price
-    qty = round(qty, 4) if is_crypto else int(qty)
+    qty = round(dollar_size / price, 4) if is_crypto else int(dollar_size / price)
     if qty <= 0:
         return
     is_long = side_str == "LONG"
@@ -101,50 +80,55 @@ def execute_order(symbol, side_str, price, atr, equity, is_crypto=False):
         print(f"Skipped {symbol}: {e}")
 
 def run():
-    tf_15m = TimeFrame(15, TimeFrameUnit.Minute)
-    start_dt = datetime.now(timezone.utc) - timedelta(days=3)
+    with open("config.json") as f:
+        cfg = json.load(f)
+    tf = TimeFrame(15, TimeFrameUnit.Minute)
+    start_dt = datetime.now(timezone.utc) - timedelta(days=4)
     positions = trading.get_all_positions()
-    manage_open_crypto(positions, tf_15m, start_dt)
+    manage_crypto(positions, tf, start_dt)
+
+    if not cfg.get("enabled", True):
+        print("BOT PAUSED via website control.")
+        return
 
     positions = trading.get_all_positions()
-    acct = trading.get_account()
-    equity = float(acct.equity)
+    equity = float(trading.get_account().equity)
     open_syms = {p.symbol.replace("/", "") for p in positions}
-    slots = MAX_POSITIONS - len(positions)
-    print(f"Equity: ${equity:,.2f} | Open: {len(positions)}/{MAX_POSITIONS}")
+    slots = int(cfg.get("max_positions", 8)) - len(positions)
+    mode = cfg.get("mode", "smart")
+    print(f"Equity: ${equity:,.2f} | Open: {len(positions)}/{cfg.get('max_positions', 8)} | Mode: {mode}")
     if slots <= 0:
         return
 
     candidates = []
-    for pair in CRYPTO_PAIRS:
+    for pair in cfg.get("crypto", []):
         if pair.replace("/", "") in open_syms:
             continue
         try:
-            bars = crypto_data.get_crypto_bars(CryptoBarsRequest(symbol_or_symbols=pair, timeframe=tf_15m, start=start_dt)).df
+            bars = crypto_data.get_crypto_bars(CryptoBarsRequest(symbol_or_symbols=pair, timeframe=tf, start=start_dt)).df
             if not bars.empty:
-                sig = analyze_setup(bars.reset_index(), is_crypto=True)
+                sig = analyze(bars.reset_index(), mode, True)
                 if sig:
                     candidates.append((sig[3], pair, sig[0], sig[1], sig[2], True))
-        except Exception as e:
-            print(f"Data error {pair}: {e}")
+        except Exception:
+            continue
 
     if trading.get_clock().is_open:
-        for sym in get_top_stocks(40):
+        for sym in cfg.get("stocks", []):
             if sym in open_syms:
                 continue
             try:
-                bars = stock_data.get_stock_bars(StockBarsRequest(symbol_or_symbols=sym, timeframe=tf_15m, start=start_dt)).df
+                bars = stock_data.get_stock_bars(StockBarsRequest(symbol_or_symbols=sym, timeframe=tf, start=start_dt)).df
                 if not bars.empty:
-                    sig = analyze_setup(bars.reset_index(), is_crypto=False)
+                    sig = analyze(bars.reset_index(), mode, False)
                     if sig:
                         candidates.append((sig[3], sym, sig[0], sig[1], sig[2], False))
             except Exception:
                 continue
 
-    print(f"Found {len(candidates)} active setups")
     candidates.sort(key=lambda x: x[0], reverse=True)
     for _, sym, side_str, price, atr, is_crypto in candidates[:slots]:
-        execute_order(sym, side_str, price, atr, equity, is_crypto)
+        execute(sym, side_str, price, atr, equity, is_crypto)
 
 if __name__ == "__main__":
     run()
