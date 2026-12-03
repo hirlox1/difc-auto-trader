@@ -24,22 +24,20 @@ CRYPTO_PAIRS = [
 MAX_POSITIONS = 8
 RISK_PCT = 0.01  # Strictly 1% max risk per trade
 
-def analyze_momentum(df):
-    if len(df) < 30:
+def analyze_setup(df, is_crypto=False):
+    if len(df) < 25:
         return None
     close, high, low = df["close"], df["high"], df["low"]
-    ema9 = close.ewm(span=9, adjust=False).mean()
     ema21 = close.ewm(span=21, adjust=False).mean()
     tr = pd.concat([high - low, (high - close.shift()).abs(), (low - close.shift()).abs()], axis=1).max(axis=1)
     atr = tr.ewm(alpha=1/14, adjust=False).mean()
 
-    c, e9, e21, a = float(close.iloc[-1]), float(ema9.iloc[-1]), float(ema21.iloc[-1]), float(atr.iloc[-1])
-    score = (c - e21) / c
-    if c > e21:
-        return "LONG", c, a, score
-    if c < e21:
-        return "SHORT", c, a, abs(score)
-    return None
+    c, e21, a = float(close.iloc[-1]), float(ema21.iloc[-1]), float(atr.iloc[-1])
+    dist = abs(c - e21) / c
+    if is_crypto:
+        # Always trade crypto 24/7: momentum breakout if above EMA21, dip-bounce if below EMA21
+        return "LONG", c, a, dist
+    return ("LONG" if c >= e21 else "SHORT"), c, a, dist
 
 def manage_open_crypto(positions, tf_15m, start_dt):
     for p in positions:
@@ -77,8 +75,6 @@ def get_top_stocks(limit=40):
     return [m[0] for m in movers[:limit]]
 
 def execute_order(symbol, side_str, price, atr, equity, is_crypto=False):
-    if is_crypto and side_str == "SHORT":
-        return
     stop_dist = 1.2 * atr
     if stop_dist <= 0:
         return
@@ -126,8 +122,8 @@ def run():
         try:
             bars = crypto_data.get_crypto_bars(CryptoBarsRequest(symbol_or_symbols=pair, timeframe=tf_15m, start=start_dt)).df
             if not bars.empty:
-                sig = analyze_momentum(bars.reset_index())
-                if sig and sig[0] == "LONG":
+                sig = analyze_setup(bars.reset_index(), is_crypto=True)
+                if sig:
                     candidates.append((sig[3], pair, sig[0], sig[1], sig[2], True))
         except Exception as e:
             print(f"Data error {pair}: {e}")
@@ -139,7 +135,7 @@ def run():
             try:
                 bars = stock_data.get_stock_bars(StockBarsRequest(symbol_or_symbols=sym, timeframe=tf_15m, start=start_dt)).df
                 if not bars.empty:
-                    sig = analyze_momentum(bars.reset_index())
+                    sig = analyze_setup(bars.reset_index(), is_crypto=False)
                     if sig:
                         candidates.append((sig[3], sym, sig[0], sig[1], sig[2], False))
             except Exception:
