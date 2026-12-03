@@ -1,0 +1,7 @@
+{
+  "enabled": true,
+  "mode": "smart",
+  "max_positions": 8,
+  "crypto": ["BTC/USD", "ETH/USD", "SOL/USD", "XRP/USD", "AVAX/USD", "LINK/USD", "DOGE/USD", "LTC/USD"],
+  "stocks": ["NVDA", "TSLA", "AAPL", "MSFT", "AMZN", "META", "GOOGL", "AMD", "SPY", "QQQ"]
+}
