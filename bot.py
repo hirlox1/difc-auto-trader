@@ -1,87 +1,136 @@
-import os, yfinance as yf, pandas as pd
+import os
+import pandas as pd
+import numpy as np
 from alpaca.trading.client import TradingClient
-from alpaca.trading.requests import GetAssetsRequest, MarketOrderRequest, StopLossRequest, TakeProfitRequest
-from alpaca.trading.enums import AssetClass, AssetStatus, OrderSide, TimeInForce, OrderClass
-from alpaca.data.historical import StockHistoricalDataClient
-from alpaca.data.requests import StockSnapshotRequest
+from alpaca.trading.requests import MarketOrderRequest, TakeProfitRequest, StopLossRequest, GetAssetsRequest
+from alpaca.trading.enums import OrderSide, TimeInForce, OrderClass, AssetClass
+from alpaca.data.historical import StockHistoricalDataClient, CryptoHistoricalDataClient
+from alpaca.data.requests import StockBarsRequest, CryptoBarsRequest, StockSnapshotRequest
+from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 
 API_KEY = os.environ["ALPACA_API_KEY"]
 SECRET_KEY = os.environ["ALPACA_SECRET_KEY"]
-TOP_10_CRYPTOS = ["BTC/USD","ETH/USD","SOL/USD","XRP/USD","AVAX/USD","LINK/USD","DOGE/USD","ADA/USD","DOT/USD","LTC/USD"]
 
-client = TradingClient(API_KEY, SECRET_KEY, paper=True)
-data_client = StockHistoricalDataClient(API_KEY, SECRET_KEY)
+trading = TradingClient(API_KEY, SECRET_KEY, paper=True)
+stock_data = StockHistoricalDataClient(API_KEY, SECRET_KEY)
+crypto_data = CryptoHistoricalDataClient(API_KEY, SECRET_KEY)
 
-def get_active_movers(max_candidates=120):
-    assets = client.get_all_assets(GetAssetsRequest(asset_class=AssetClass.US_EQUITY, status=AssetStatus.ACTIVE))
+CRYPTO_PAIRS = ["BTC/USD", "ETH/USD", "SOL/USD", "XRP/USD", "AVAX/USD", "LINK/USD", "DOGE/USD", "ADA/USD", "DOT/USD", "LTC/USD"]
+MAX_POSITIONS = 8
+RISK_PCT = 0.01  # Strictly 1% max risk per trade
+
+def compute_indicators(df):
+    close = df["close"]
+    high, low, vol = df["high"], df["low"], df["volume"]
+    df["ema20"] = close.ewm(span=20, adjust=False).mean()
+    df["ema50"] = close.ewm(span=50, adjust=False).mean()
+    df["ema200"] = close.ewm(span=200, adjust=False).mean()
+    delta = close.diff()
+    gain = delta.clip(lower=0).ewm(alpha=1/14, adjust=False).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean()
+    df["rsi"] = 100 - (100 / (1 + gain / loss.replace(0, np.nan)))
+    tr = pd.concat([high - low, (high - close.shift()).abs(), (low - close.shift()).abs()], axis=1).max(axis=1)
+    df["atr"] = tr.ewm(alpha=1/14, adjust=False).mean()
+    df["vol_avg"] = vol.rolling(20).mean()
+    return df
+
+def check_4_confirmations(df):
+    if len(df) < 205:
+        return None
+    df = compute_indicators(df)
+    curr, prev = df.iloc[-1], df.iloc[-2]
+    vol_surge = curr["volume"] > 1.3 * curr["vol_avg"]
+    # Long: Above EMA200 + EMA20 crosses above EMA50 + RSI 45-68 + 1.3x Volume
+    if curr["close"] > curr["ema200"] and prev["ema20"] <= prev["ema50"] and curr["ema20"] > curr["ema50"] and 45 <= curr["rsi"] <= 68 and vol_surge:
+        return "LONG", float(curr["close"]), float(curr["atr"])
+    # Short (Stocks): Below EMA200 + EMA20 crosses below EMA50 + RSI 32-55 + 1.3x Volume
+    if curr["close"] < curr["ema200"] and prev["ema20"] >= prev["ema50"] and curr["ema20"] < curr["ema50"] and 32 <= curr["rsi"] <= 55 and vol_surge:
+        return "SHORT", float(curr["close"]), float(curr["atr"])
+    return None
+
+def get_top_stock_movers(limit=25):
+    assets = trading.get_all_assets(GetAssetsRequest(asset_class=AssetClass.US_EQUITY, status="active"))
     symbols = [a.symbol for a in assets if a.tradable and a.fractionable and "." not in a.symbol]
     movers = []
-    for i in range(0, len(symbols), 500):
+    for i in range(0, len(symbols), 1000):
         try:
-            snaps = data_client.get_stock_snapshot(StockSnapshotRequest(symbol_or_symbols=symbols[i:i+500]))
+            snaps = stock_data.get_stock_snapshot(StockSnapshotRequest(symbol_or_symbols=symbols[i:i+1000]))
             for sym, s in snaps.items():
-                if s and s.daily_bar and s.daily_bar.close >= 5 and s.daily_bar.volume >= 500000:
-                    movers.append((s.daily_bar.volume, sym))
-        except Exception: continue
-    movers.sort(reverse=True)
-    return [sym for _, sym in movers[:max_candidates]], len(symbols)
+                if s and s.daily_bar and s.daily_bar.close >= 10 and s.daily_bar.volume >= 1_000_000:
+                    movers.append((sym, s.daily_bar.volume * s.daily_bar.close))
+        except Exception:
+            continue
+    movers.sort(key=lambda x: x[1], reverse=True)
+    return [m[0] for m in movers[:limit]]
 
-def scan_batch(yf_syms):
-    if not yf_syms: return {}
-    data = yf.download(yf_syms, period="5d", interval="15m", group_by="ticker", progress=False, threads=True)
-    out = {}
-    for s in yf_syms:
-        try:
-            df = (data[s] if len(yf_syms) > 1 else data).dropna()
-            if len(df) < 60: continue
-            c, h, l = df["Close"], df["High"], df["Low"]
-            e20, e50 = c.ewm(span=20, adjust=False).mean(), c.ewm(span=50, adjust=False).mean()
-            d = c.diff()
-            rs = d.clip(lower=0).ewm(alpha=1/14, adjust=False).mean() / (-d.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean()
-            rsi = 100 - (100 / (1 + rs))
-            atr = pd.concat([h-l, (h-c.shift()).abs(), (l-c.shift()).abs()], axis=1).max(axis=1).ewm(alpha=1/14, adjust=False).mean()
-            if e20.iloc[-1] > e50.iloc[-1] and e20.iloc[-2] <= e50.iloc[-2] and rsi.iloc[-1] < 65:
-                out[s] = ("BUY", float(c.iloc[-1]), float(atr.iloc[-1]))
-            elif e20.iloc[-1] < e50.iloc[-1] and e20.iloc[-2] >= e50.iloc[-2] and rsi.iloc[-1] > 35:
-                out[s] = ("SELL", float(c.iloc[-1]), float(atr.iloc[-1]))
-        except Exception: continue
-    return out
+def place_trade(symbol, side_str, price, atr, equity, is_crypto=False):
+    if is_crypto and side_str == "SHORT":
+        return  # Alpaca spot crypto is long-only
+    stop_dist = 1.2 * atr
+    if stop_dist <= 0:
+        return
+    risk_dollars = equity * RISK_PCT
+    qty = risk_dollars / stop_dist
+    qty = round(qty, 4) if is_crypto else int(qty)
+    if qty <= 0 or (qty * price) > (equity * 0.25):
+        return
+    is_long = side_str == "LONG"
+    sl = round(price - stop_dist if is_long else price + stop_dist, 2)
+    tp = round(price + 2 * stop_dist if is_long else price - 2 * stop_dist, 2)
+    side = OrderSide.BUY if is_long else OrderSide.SELL
+    try:
+        if is_crypto:
+            trading.submit_order(MarketOrderRequest(symbol=symbol, qty=qty, side=side, time_in_force=TimeInForce.GTC))
+        else:
+            trading.submit_order(MarketOrderRequest(
+                symbol=symbol, qty=qty, side=side, time_in_force=TimeInForce.DAY,
+                order_class=OrderClass.BRACKET,
+                take_profit=TakeProfitRequest(limit_price=tp),
+                stop_loss=StopLossRequest(stop_price=sl)
+            ))
+        print(f"EXECUTED {side_str} {symbol} | Qty: {qty} | Entry: ~{price:.2f} | SL: {sl} | TP: {tp}")
+    except Exception as e:
+        print(f"Order skipped for {symbol}: {e}")
 
 def run():
-    pos = client.get_all_positions()
-    open_s = {p.symbol for p in pos}
-    for p in pos:
-        if p.asset_class == AssetClass.CRYPTO:
-            pl_pct = float(p.unrealized_plpc)
-            if pl_pct <= -0.025 or pl_pct >= 0.05:
-                client.close_position(p.symbol)
-                print(f"CLOSED CRYPTO {p.symbol} at {pl_pct*100:.2f}% P&L")
-    if len(pos) >= 8: return
-    acct = client.get_account()
-    equity, bp = float(acct.equity), float(acct.non_marginable_buying_power)
-    for ys, (sd, pr, at) in scan_batch([c.replace("/", "-") for c in TOP_10_CRYPTOS]).items():
-        asym = ys.replace("-", "/")
-        if sd == "BUY" and asym.replace("/", "") not in open_s and at > 0:
-            qty = min(round((equity * 0.01) / (at * 1.2), 4), round((bp * 0.20) / pr, 4))
-            if qty > 0 and qty * pr >= 10:
-                client.submit_order(MarketOrderRequest(symbol=asym, qty=qty, side=OrderSide.BUY, time_in_force=TimeInForce.GTC))
-                print(f"CRYPTO BUY: {qty} {asym} @ ~${pr:.4f}")
-    if client.get_clock().is_open:
-        movers, total = get_active_movers()
-        for s, (sd, pr, at) in scan_batch(movers).items():
-            if s not in open_s and at > 0:
-                stop = at * 1.2
-                qty = min(int((equity * 0.01) // stop), int((float(acct.buying_power) * 0.20) // pr))
-                if qty >= 1:
-                    sl = round(pr - stop if sd == "BUY" else pr + stop, 2)
-                    tp = round(pr + stop*2 if sd == "BUY" else pr - stop*2, 2)
-                    client.submit_order(MarketOrderRequest(symbol=s, qty=qty, side=OrderSide.BUY if sd=="BUY" else OrderSide.SELL,
-                        time_in_force=TimeInForce.DAY, order_class=OrderClass.BRACKET,
-                        stop_loss=StopLossRequest(stop_price=sl), take_profit=TakeProfitRequest(limit_price=tp)))
-                    print(f"STOCK {sd}: {qty} {s} @ ~${pr:.2f}")
-        print(f"Scanned {len(movers)} top movers out of {total} total Alpaca stocks.")
-    else:
-        print("24/7 Crypto scan done. US Market closed right now.")
+    acct = trading.get_account()
+    equity = float(acct.equity)
+    positions = trading.get_all_positions()
+    open_syms = {p.symbol.replace("/", "") for p in positions}
+    slots = MAX_POSITIONS - len(positions)
+    print(f"Equity: ${equity:,.2f} | Open Positions: {len(positions)}/{MAX_POSITIONS}")
+    if slots <= 0:
+        return
+
+    tf_15m = TimeFrame(15, TimeFrameUnit.Minute)
+    # 1. Scan 10 Crypto Pairs 24/7
+    for pair in CRYPTO_PAIRS:
+        if slots <= 0 or pair.replace("/", "") in open_syms:
+            continue
+        try:
+            bars = crypto_data.get_crypto_bars(CryptoBarsRequest(symbol_or_symbols=pair, timeframe=tf_15m, limit=220)).df
+            if not bars.empty:
+                sig = check_4_confirmations(bars.reset_index())
+                if sig:
+                    place_trade(pair, sig[0], sig[1], sig[2], equity, is_crypto=True)
+                    slots -= 1
+        except Exception:
+            continue
+
+    # 2. Scan Top High-Volume US Stocks when market is open
+    if trading.get_clock().is_open and slots > 0:
+        for sym in get_top_stock_movers(25):
+            if slots <= 0 or sym in open_syms:
+                continue
+            try:
+                bars = stock_data.get_stock_bars(StockBarsRequest(symbol_or_symbols=sym, timeframe=tf_15m, limit=220)).df
+                if not bars.empty:
+                    sig = check_4_confirmations(bars.reset_index())
+                    if sig:
+                        place_trade(sym, sig[0], sig[1], sig[2], equity, is_crypto=False)
+                        slots -= 1
+            except Exception:
+                continue
 
 if __name__ == "__main__":
     run()
