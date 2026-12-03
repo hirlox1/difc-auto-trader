@@ -1,7 +1,6 @@
 import os
 from datetime import datetime, timedelta, timezone
 import pandas as pd
-import numpy as np
 from alpaca.trading.client import TradingClient
 from alpaca.trading.requests import MarketOrderRequest, TakeProfitRequest, StopLossRequest, GetAssetsRequest
 from alpaca.trading.enums import OrderSide, TimeInForce, OrderClass, AssetClass
@@ -35,7 +34,6 @@ def analyze_setup(df, is_crypto=False):
     c, e21, a = float(close.iloc[-1]), float(ema21.iloc[-1]), float(atr.iloc[-1])
     dist = abs(c - e21) / c
     if is_crypto:
-        # Always trade crypto 24/7: momentum breakout if above EMA21, dip-bounce if below EMA21
         return "LONG", c, a, dist
     return ("LONG" if c >= e21 else "SHORT"), c, a, dist
 
@@ -76,11 +74,13 @@ def get_top_stocks(limit=40):
 
 def execute_order(symbol, side_str, price, atr, equity, is_crypto=False):
     stop_dist = 1.2 * atr
-    if stop_dist <= 0:
+    if stop_dist <= 0 or price <= 0:
         return
-    qty = (equity * RISK_PCT) / stop_dist
+    # Size for 1% max risk, capped at 12% of equity per slot so all 8 slots fit cleanly
+    dollar_size = min((equity * RISK_PCT) / (stop_dist / price), equity * 0.12)
+    qty = dollar_size / price
     qty = round(qty, 4) if is_crypto else int(qty)
-    if qty <= 0 or (qty * price) > (equity * 0.25):
+    if qty <= 0:
         return
     is_long = side_str == "LONG"
     sl = round(price - stop_dist if is_long else price + stop_dist, 2)
