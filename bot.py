@@ -5,7 +5,7 @@ from alpaca.trading.client import TradingClient
 from alpaca.trading.requests import MarketOrderRequest, TakeProfitRequest, StopLossRequest, GetAssetsRequest
 from alpaca.trading.enums import OrderSide, TimeInForce, OrderClass, AssetClass
 from alpaca.data.historical import StockHistoricalDataClient, CryptoHistoricalDataClient
-from alpaca.data.requests import StockBarsRequest, CryptoBarsRequest, StockSnapshotRequest
+from alpaca.data.requests import StockBarsRequest, CryptoBarsRequest, StockSnapshotRequest, CryptoLatestQuoteRequest
 from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 
 API_KEY = os.environ["ALPACA_API_KEY"]
@@ -15,40 +15,56 @@ trading = TradingClient(API_KEY, SECRET_KEY, paper=True)
 stock_data = StockHistoricalDataClient(API_KEY, SECRET_KEY)
 crypto_data = CryptoHistoricalDataClient(API_KEY, SECRET_KEY)
 
-CRYPTO_PAIRS = ["BTC/USD", "ETH/USD", "SOL/USD", "XRP/USD", "AVAX/USD", "LINK/USD", "DOGE/USD", "ADA/USD", "DOT/USD", "LTC/USD"]
+CRYPTO_PAIRS = [
+    "BTC/USD", "ETH/USD", "SOL/USD", "XRP/USD", "AVAX/USD", "LINK/USD",
+    "DOGE/USD", "ADA/USD", "DOT/USD", "LTC/USD", "BCH/USD", "UNI/USD",
+    "AAVE/USD", "SHIB/USD", "PEPE/USD", "SUI/USD", "NEAR/USD", "ATOM/USD"
+]
 MAX_POSITIONS = 8
 RISK_PCT = 0.01  # Strictly 1% max risk per trade
 
-def compute_indicators(df):
-    close = df["close"]
-    high, low, vol = df["high"], df["low"], df["volume"]
-    df["ema20"] = close.ewm(span=20, adjust=False).mean()
-    df["ema50"] = close.ewm(span=50, adjust=False).mean()
-    df["ema200"] = close.ewm(span=200, adjust=False).mean()
+def analyze_momentum(df):
+    if len(df) < 60:
+        return None
+    close, high, low = df["close"], df["high"], df["low"]
+    ema9 = close.ewm(span=9, adjust=False).mean()
+    ema21 = close.ewm(span=21, adjust=False).mean()
     delta = close.diff()
     gain = delta.clip(lower=0).ewm(alpha=1/14, adjust=False).mean()
     loss = (-delta.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean()
-    df["rsi"] = 100 - (100 / (1 + gain / loss.replace(0, np.nan)))
+    rsi = 100 - (100 / (1 + gain / loss.replace(0, np.nan)))
     tr = pd.concat([high - low, (high - close.shift()).abs(), (low - close.shift()).abs()], axis=1).max(axis=1)
-    df["atr"] = tr.ewm(alpha=1/14, adjust=False).mean()
-    df["vol_avg"] = vol.rolling(20).mean()
-    return df
+    atr = tr.ewm(alpha=1/14, adjust=False).mean()
 
-def check_4_confirmations(df):
-    if len(df) < 205:
-        return None
-    df = compute_indicators(df)
-    curr, prev = df.iloc[-1], df.iloc[-2]
-    vol_surge = curr["volume"] > 1.3 * curr["vol_avg"]
-    # Long: Above EMA200 + EMA20 crosses above EMA50 + RSI 45-68 + 1.3x Volume
-    if curr["close"] > curr["ema200"] and prev["ema20"] <= prev["ema50"] and curr["ema20"] > curr["ema50"] and 45 <= curr["rsi"] <= 68 and vol_surge:
-        return "LONG", float(curr["close"]), float(curr["atr"])
-    # Short (Stocks): Below EMA200 + EMA20 crosses below EMA50 + RSI 32-55 + 1.3x Volume
-    if curr["close"] < curr["ema200"] and prev["ema20"] >= prev["ema50"] and curr["ema20"] < curr["ema50"] and 32 <= curr["rsi"] <= 55 and vol_surge:
-        return "SHORT", float(curr["close"]), float(curr["atr"])
+    c, e9, e21, r, a = float(close.iloc[-1]), float(ema9.iloc[-1]), float(ema21.iloc[-1]), float(rsi.iloc[-1]), float(atr.iloc[-1])
+    score = abs(e9 - e21) / c
+    if c > e9 > e21 and 45 <= r <= 75:
+        return "LONG", c, a, score
+    if c < e9 < e21 and 25 <= r <= 55:
+        return "SHORT", c, a, score
     return None
 
-def get_top_stock_movers(limit=25):
+def manage_open_crypto(positions, tf_15m):
+    for p in positions:
+        if p.asset_class != AssetClass.CRYPTO:
+            continue
+        pair = p.symbol if "/" in p.symbol else p.symbol[:-3] + "/" + p.symbol[-3:]
+        try:
+            bars = crypto_data.get_crypto_bars(CryptoBarsRequest(symbol_or_symbols=pair, timeframe=tf_15m, limit=30)).df
+            if bars.empty:
+                continue
+            df = bars.reset_index()
+            tr = pd.concat([df["high"] - df["low"], (df["high"] - df["close"].shift()).abs(), (df["low"] - df["close"].shift()).abs()], axis=1).max(axis=1)
+            atr = float(tr.ewm(alpha=1/14, adjust=False).mean().iloc[-1])
+            entry, curr = float(p.avg_entry_price), float(p.current_price)
+            stop_dist = 1.2 * atr
+            if curr <= entry - stop_dist or curr >= entry + 2 * stop_dist:
+                trading.close_position(p.symbol)
+                print(f"CLOSED CRYPTO {pair} | Entry: {entry:.4f} | Exit: {curr:.4f}")
+        except Exception as e:
+            print(f"Crypto exit check skipped {pair}: {e}")
+
+def get_top_stocks(limit=40):
     assets = trading.get_all_assets(GetAssetsRequest(asset_class=AssetClass.US_EQUITY, status="active"))
     symbols = [a.symbol for a in assets if a.tradable and a.fractionable and "." not in a.symbol]
     movers = []
@@ -56,21 +72,20 @@ def get_top_stock_movers(limit=25):
         try:
             snaps = stock_data.get_stock_snapshot(StockSnapshotRequest(symbol_or_symbols=symbols[i:i+1000]))
             for sym, s in snaps.items():
-                if s and s.daily_bar and s.daily_bar.close >= 10 and s.daily_bar.volume >= 1_000_000:
+                if s and s.daily_bar and s.daily_bar.close >= 5 and s.daily_bar.volume >= 500_000:
                     movers.append((sym, s.daily_bar.volume * s.daily_bar.close))
         except Exception:
             continue
     movers.sort(key=lambda x: x[1], reverse=True)
     return [m[0] for m in movers[:limit]]
 
-def place_trade(symbol, side_str, price, atr, equity, is_crypto=False):
+def execute_order(symbol, side_str, price, atr, equity, is_crypto=False):
     if is_crypto and side_str == "SHORT":
-        return  # Alpaca spot crypto is long-only
+        return
     stop_dist = 1.2 * atr
     if stop_dist <= 0:
         return
-    risk_dollars = equity * RISK_PCT
-    qty = risk_dollars / stop_dist
+    qty = (equity * RISK_PCT) / stop_dist
     qty = round(qty, 4) if is_crypto else int(qty)
     if qty <= 0 or (qty * price) > (equity * 0.25):
         return
@@ -88,49 +103,56 @@ def place_trade(symbol, side_str, price, atr, equity, is_crypto=False):
                 take_profit=TakeProfitRequest(limit_price=tp),
                 stop_loss=StopLossRequest(stop_price=sl)
             ))
-        print(f"EXECUTED {side_str} {symbol} | Qty: {qty} | Entry: ~{price:.2f} | SL: {sl} | TP: {tp}")
+        print(f"TRADED {side_str} {symbol} | Qty: {qty} | Price: {price:.4f} | SL: {sl} | TP: {tp}")
     except Exception as e:
-        print(f"Order skipped for {symbol}: {e}")
+        print(f"Skipped {symbol}: {e}")
 
 def run():
+    tf_15m = TimeFrame(15, TimeFrameUnit.Minute)
+    positions = trading.get_all_positions()
+    manage_open_crypto(positions, tf_15m)
+
+    positions = trading.get_all_positions()
     acct = trading.get_account()
     equity = float(acct.equity)
-    positions = trading.get_all_positions()
     open_syms = {p.symbol.replace("/", "") for p in positions}
     slots = MAX_POSITIONS - len(positions)
-    print(f"Equity: ${equity:,.2f} | Open Positions: {len(positions)}/{MAX_POSITIONS}")
+    print(f"Equity: ${equity:,.2f} | Open: {len(positions)}/{MAX_POSITIONS}")
     if slots <= 0:
         return
 
-    tf_15m = TimeFrame(15, TimeFrameUnit.Minute)
-    # 1. Scan 10 Crypto Pairs 24/7
+    candidates = []
+    # Scan 18 Crypto Pairs 24/7
     for pair in CRYPTO_PAIRS:
-        if slots <= 0 or pair.replace("/", "") in open_syms:
+        if pair.replace("/", "") in open_syms:
             continue
         try:
-            bars = crypto_data.get_crypto_bars(CryptoBarsRequest(symbol_or_symbols=pair, timeframe=tf_15m, limit=220)).df
+            bars = crypto_data.get_crypto_bars(CryptoBarsRequest(symbol_or_symbols=pair, timeframe=tf_15m, limit=80)).df
             if not bars.empty:
-                sig = check_4_confirmations(bars.reset_index())
+                sig = analyze_momentum(bars.reset_index())
                 if sig:
-                    place_trade(pair, sig[0], sig[1], sig[2], equity, is_crypto=True)
-                    slots -= 1
+                    candidates.append((sig[3], pair, sig[0], sig[1], sig[2], True))
         except Exception:
             continue
 
-    # 2. Scan Top High-Volume US Stocks when market is open
-    if trading.get_clock().is_open and slots > 0:
-        for sym in get_top_stock_movers(25):
-            if slots <= 0 or sym in open_syms:
+    # Scan Top 40 US Stocks when market is open
+    if trading.get_clock().is_open:
+        for sym in get_top_stocks(40):
+            if sym in open_syms:
                 continue
             try:
-                bars = stock_data.get_stock_bars(StockBarsRequest(symbol_or_symbols=sym, timeframe=tf_15m, limit=220)).df
+                bars = stock_data.get_stock_bars(StockBarsRequest(symbol_or_symbols=sym, timeframe=tf_15m, limit=80)).df
                 if not bars.empty:
-                    sig = check_4_confirmations(bars.reset_index())
+                    sig = analyze_momentum(bars.reset_index())
                     if sig:
-                        place_trade(sym, sig[0], sig[1], sig[2], equity, is_crypto=False)
-                        slots -= 1
+                        candidates.append((sig[3], sym, sig[0], sig[1], sig[2], False))
             except Exception:
                 continue
+
+    # Rank strongest momentum setups first and fill all open slots immediately
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    for _, sym, side_str, price, atr, is_crypto in candidates[:slots]:
+        execute_order(sym, side_str, price, atr, equity, is_crypto)
 
 if __name__ == "__main__":
     run()
