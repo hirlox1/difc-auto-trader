@@ -1,7 +1,6 @@
 {
-  "enabled": true,
-  "mode": "smart",
-  "max_positions": 8,
-  "crypto": ["BTC/USD", "ETH/USD", "SOL/USD", "XRP/USD", "AVAX/USD", "LINK/USD", "DOGE/USD", "LTC/USD"],
-  "stocks": ["NVDA", "TSLA", "AAPL", "MSFT", "AMZN", "META", "GOOGL", "AMD", "SPY", "QQQ"]
+  "bot_active": true,
+  "risk_per_trade": 0.01,
+  "stocks": ["NVDA", "AAPL", "SPY", "TSLA", "MSFT", "AMD"],
+  "crypto": ["BTC/USD", "ETH/USD", "SOL/USD"]
 }
